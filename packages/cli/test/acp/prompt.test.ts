@@ -485,6 +485,29 @@ describe("acp prompt turns over the wire", () => {
     expect(await rpcError(acp.prompt(acp.sessionId, "hello"))).toMatchObject(expected)
   })
 
+  test("reports usage before returning a provider error", async () => {
+    await using acp = await startSession({
+      onPrompt: ({ sessionID, id }) => [
+        delivered(sessionID, id),
+        durableEvent("session.step.failed", {
+          sessionID,
+          assistantMessageID: "msg_failed",
+          error: { type: "provider.rate-limit", message: "slow down" },
+          cost: 0,
+          tokens: { ...tokens(), input: 30, output: 3 },
+        }),
+        succeeded(sessionID),
+      ],
+    })
+
+    expect(await rpcError(acp.prompt(acp.sessionId, "hello"))).toMatchObject({
+      code: -32603,
+      message: expect.stringContaining("slow down"),
+    })
+    const before = receivedBeforeResponse(acp, (message) => "error" in message)
+    expect(before).toContainEqual(expect.objectContaining({ sessionUpdate: "usage_update", used: 33 }))
+  })
+
   test("session/cancel during prompt setup or before admission returns cancelled", async () => {
     await using dir = await tmpdir()
     await Bun.write(path.join(dir.path, "notes.md"), "# notes\n")
@@ -671,9 +694,12 @@ const isCancelledResponse = Schema.is(
   Schema.Struct({ result: Schema.Struct({ stopReason: Schema.Literal("cancelled") }) }),
 )
 
-// Session updates the client received before the cancelled prompt response.
-function receivedBeforeResponse(acp: Wire) {
-  const response = acp.received.findIndex(isCancelledResponse)
+// Session updates the client received before the selected prompt response.
+function receivedBeforeResponse(
+  acp: Wire,
+  matchesResponse: (message: Wire["received"][number]) => boolean = isCancelledResponse,
+) {
+  const response = acp.received.findIndex(matchesResponse)
   expect(response).toBeGreaterThan(-1)
   const count = acp.received
     .slice(0, response)

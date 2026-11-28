@@ -49,11 +49,10 @@ async fn admitted(acp: &Wire) {
     acp.request("session/set_mode", json!({ "sessionId": acp.session_id, "modeId": "build" })).await.unwrap();
 }
 
-/// Session updates the client received before the cancelled prompt response.
-fn received_before_response(acp: &Wire) -> Vec<Value> {
+/// Session updates the client received before the selected prompt response.
+fn received_before_response(acp: &Wire, matches_response: impl Fn(&Value) -> bool) -> Vec<Value> {
     let received = lock(&acp.received).clone();
-    let response =
-        received.iter().position(|message| message["result"]["stopReason"] == "cancelled").expect("cancelled response");
+    let response = received.iter().position(matches_response).expect("prompt response");
     received[..response]
         .iter()
         .filter(|message| message["method"] == "session/update")
@@ -512,6 +511,42 @@ async fn maps_failures_to_acp_errors() {
 }
 
 #[tokio::test]
+async fn reports_usage_before_returning_a_provider_error() {
+    let acp = start_session(
+        WireOptions {
+            on_prompt: Some(events(|call| {
+                let session = &call.session_id;
+                vec![
+                    delivered(session, &call.id),
+                    durable_event(
+                        "session.step.failed",
+                        json!({
+                            "sessionID": session,
+                            "assistantMessageID": "msg_failed",
+                            "error": { "type": "provider.rate-limit", "message": "slow down" },
+                            "cost": 0,
+                            "tokens": usage(30, 3, 0, 0, 0),
+                        }),
+                    ),
+                    succeeded(session),
+                ]
+            })),
+            ..WireOptions::default()
+        },
+        json!({}),
+    )
+    .await;
+
+    let error = acp.prompt(&acp.session_id, "hello").await.unwrap_err();
+    assert_matches(&error.json(), &json!({ "code": -32603, "message": "Internal error: slow down" }));
+    assert!(
+        received_before_response(&acp, |message| message.get("error").is_some())
+            .iter()
+            .any(|update| crate::wire::matches(update, &json!({ "sessionUpdate": "usage_update", "used": 33 }),))
+    );
+}
+
+#[tokio::test]
 async fn session_cancel_during_setup_or_before_admission_returns_cancelled() {
     let dir = opencode_util::temp::tempdir().unwrap();
     std::fs::write(dir.path().join("notes.md"), "# notes\n").unwrap();
@@ -621,7 +656,7 @@ async fn session_cancel_forwards_the_servers_wind_down_before_resolving_cancelle
             "_meta": {},
         })
     );
-    let before = received_before_response(&acp);
+    let before = received_before_response(&acp, |message| message["result"]["stopReason"] == "cancelled");
     assert!(before.iter().any(|update| crate::wire::matches(
         update,
         &json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_sleep", "status": "failed" })
@@ -671,7 +706,7 @@ async fn stops_waiting_for_a_wind_down_that_never_ends_and_fails_the_tools_left_
     acp.notify("session/cancel", json!({ "sessionId": acp.session_id }));
 
     assert_eq!(prompt.await.unwrap().unwrap(), json!({ "stopReason": "cancelled", "_meta": {} }));
-    let before = received_before_response(&acp);
+    let before = received_before_response(&acp, |message| message["result"]["stopReason"] == "cancelled");
     assert!(before.iter().any(|update| crate::wire::matches(
         update,
         &json!({

@@ -363,8 +363,8 @@ export const make = Effect.fnUntraced(function* (input: {
     if (Exit.isFailure(exit) && !Cause.hasInterrupts(exit.cause)) return yield* Effect.failCause(exit.cause)
     const terminal = Exit.isSuccess(exit) ? exit.value : "interrupted"
     const failure = terminal === "interrupted" ? undefined : ACPTranslate.failure(current)
-    if (failure) return yield* failure
     yield* sendUsageUpdate(attached, current)
+    if (failure) return yield* failure
     const cancelledWhileSettling = Exit.isFailure(yield* Effect.exit(Effect.interruptible(Effect.void)))
     return ACPTranslate.response(current, attached.id, cancelledWhileSettling ? "interrupted" : terminal)
   })
