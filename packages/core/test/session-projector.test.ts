@@ -26,6 +26,7 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { fromRow } from "@opencode/core/session/info"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionDoorbell } from "@opencode/core/session/doorbell"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionStored } from "@opencode/core/session/stored"
 import { SessionBlob } from "@opencode/core/session/blob"
@@ -281,6 +282,54 @@ describe("SessionProjector", () => {
       })
       // No instruction update followed the boundary, so the fold survives.
       expect(yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie)).toMatchObject({ through_seq: 0 })
+    }),
+  )
+
+  it.effect("keeps a subagent report admitted while a revert is staged, but still discards other inbox rows", () =>
+    Effect.gen(function* () {
+      const db = yield* seedSession()
+      const bus = yield* Bus.Service
+      const inbox = yield* SessionInbox.Service
+      const boundary = SessionMessage.ID.make("msg_subagent_revert_boundary")
+      yield* db
+        .insert(SessionMessageTable)
+        .values([assistantRow(boundary, 0)])
+        .run()
+        .pipe(Effect.orDie)
+      yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+        sessionID,
+        revert: { messageID: boundary, files: [] },
+      })
+      const report = SessionMessage.ID.make("msg_subagent_revert_report")
+      const notice = SessionMessage.ID.make("msg_subagent_revert_notice")
+      yield* inbox.admit({
+        id: report,
+        sessionID,
+        item: {
+          type: "synthetic",
+          delivery: "steer",
+          payload: SessionInbox.SyntheticPayload.make({
+            text: '<background-result kind="subagent" state="completed">done</background-result>',
+            metadata: { source: "subagent", childID: "ses_subagent_child", state: "completed" },
+          }),
+        },
+        wake: true,
+      })
+      yield* inbox.admit({
+        id: notice,
+        sessionID,
+        item: { type: "synthetic", delivery: "steer", payload: { text: "stale notice" } },
+        wake: true,
+      })
+
+      yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary })
+
+      expect(
+        yield* db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).all().pipe(Effect.orDie),
+      ).toEqual([])
+      expect((yield* SessionInbox.list(db, sessionID)).map((item) => item.id)).toEqual([report])
+      // The report's admission rang the doorbell while muted; committing keeps that owed drain.
+      expect(yield* SessionDoorbell.peek(db, sessionID)).toBe(true)
     }),
   )
 

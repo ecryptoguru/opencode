@@ -352,7 +352,10 @@ export const make = Effect.fn("Session.make")(function* () {
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
     const session = yield* get(sessionID)
     if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    return yield* SessionRevert.commit(bus, session)
+    if (!session.revert) return
+    yield* SessionRevert.commit(bus, session)
+    // A report admitted while reverted kept its ring; committing unmutes it for a drain.
+    return yield* execution.poke(sessionID)
   })
   const revert = { stage, clear, commit }
   const operations = {

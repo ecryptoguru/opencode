@@ -393,6 +393,41 @@ describe("Session.prompt", () => {
     }),
   )
 
+  it.effect("keeps a subagent report admitted during a staged revert when a new prompt commits it", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* Session.Service
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const boundary = yield* session.prompt({
+        sessionID,
+        text: "boundary",
+        resume: false,
+      })
+      yield* SessionInbox.promote(db, bus, sessionID, "steer")
+      yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+        sessionID,
+        revert: { messageID: boundary.id, files: [] },
+      })
+
+      const report = yield* session.synthetic({
+        sessionID,
+        text: '<background-result kind="subagent" sessionID="ses_child" state="completed">findings</background-result>',
+        metadata: { source: "subagent", childID: "ses_child", state: "completed" },
+      })
+
+      yield* session.prompt({ sessionID, text: "after revert", resume: false })
+
+      const inbox = yield* SessionInbox.list(db, sessionID)
+      expect(inbox.map((item) => item.id)).toContain(report.id)
+      expect(inbox.flatMap((item) => (item.type === "user" ? [item.payload.text] : []))).toEqual(["after revert"])
+      yield* SessionInbox.promote(db, bus, sessionID, "steer")
+      const messages = yield* session.messages({ sessionID })
+      expect(messages.map((message) => message.id)).toContain(report.id)
+      expect(messages.map((message) => message.id)).not.toContain(boundary.id)
+    }),
+  )
+
   it.effect("holds synthetic input behind a staged revert and discards it when committed", () =>
     Effect.gen(function* () {
       yield* setup

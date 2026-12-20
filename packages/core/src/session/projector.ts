@@ -1,7 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
 import { castDraft, produce, type WritableDraft } from "immer"
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, not, or, sql, type SQL } from "drizzle-orm"
 import { DateTime, Effect, Layer, Option, Schema, Stream } from "effect"
 import path from "path"
 import { Config } from "../config.js"
@@ -1211,23 +1211,40 @@ function projectSession(
           )
           .run()
           .pipe(Effect.orDie)
+        // A background subagent report admitted while the revert was staged belongs to the child
+        // Session's work, not the discarded history, so the commit keeps it and its owed drain.
+        const subagentReport = sql`(${SessionInboxTable.type} = 'synthetic' and coalesce(json_extract(${SessionInboxTable.payload}, '$.metadata.source'), '') = 'subagent')`
+        const preserved = yield* db
+          .select({ id: SessionInboxTable.id })
+          .from(SessionInboxTable)
+          .where(
+            and(
+              eq(SessionInboxTable.session_id, event.data.sessionID),
+              gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              subagentReport,
+            ),
+          )
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
         yield* db
           .delete(SessionInboxTable)
           .where(
             and(
               eq(SessionInboxTable.session_id, event.data.sessionID),
               gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              not(subagentReport),
             ),
           )
           .run()
           .pipe(Effect.orDie)
         // The boundary took the terminal messages with it, so the summary follows the newest one left.
         const terminal = yield* latestTerminal(db, event.data.sessionID)
-        // The discarded history takes its owed drains with it; new work rings again.
+        // The discarded history takes its owed drains with it; kept reports keep theirs, and new work rings again.
         yield* setSession(db, event.data.sessionID, {
           ...terminalSummary(terminal, false),
           revert: null,
-          doorbell: false,
+          ...(preserved ? {} : { doorbell: false }),
           time_updated: event.created,
         })
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
